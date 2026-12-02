@@ -1,0 +1,265 @@
+services:
+  # PostgreSQL with pgvector
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: haystack-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: haystack_research
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - haystack-network
+
+  # Redis for Celery and caching
+  redis:
+    image: redis:7-alpine
+    container_name: haystack-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - haystack-network
+
+  # Qdrant Vector Database
+  qdrant:
+    image: qdrant/qdrant:v1.8.0
+    container_name: haystack-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__HTTP_PORT=6333
+      - QDRANT__SERVICE__GRPC_PORT=6334
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - haystack-network
+
+  # Ollama for Local LLMs
+  ollama:
+    image: ollama/ollama:latest
+    container_name: haystack-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_ORIGINS=*
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - haystack-network
+
+  # LocalStack for S3-compatible storage (local development)
+  localstack:
+    image: localstack/localstack:3.5
+    container_name: haystack-localstack
+    ports:
+      - "4566:4566"
+      - "4510-4559:4510-4559"
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - SERVICES=s3
+      - DEBUG=1
+      - DATA_DIR=/var/lib/localstack
+      - HOST_TMP_FOLDER=${TMPDIR:-/tmp}/localstack
+      - DOCKER_HOST=unix:///var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - haystack-network
+
+  # API Server
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    container_name: haystack-api
+    ports:
+      - "8000:8000"
+    environment:
+      - HAYSTACK_CONFIG_PATH=/app/config.yaml
+      - HAYSTACK_DATABASE__HOST=postgres
+      - HAYSTACK_REDIS__HOST=redis
+      - HAYSTACK_QDRANT__HOST=qdrant
+      - HAYSTACK_STORAGE__ENDPOINT_URL=http://localstack:4566
+      - HAYSTACK_LLM__PROVIDERS__LOCAL__BASE_URL=http://ollama:11434
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    networks:
+      - haystack-network
+
+  # Celery Worker
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    # container_name removed - conflicts with deploy.replicas
+    environment:
+      - HAYSTACK_CONFIG_PATH=/app/config.yaml
+      - HAYSTACK_DATABASE__HOST=postgres
+      - HAYSTACK_REDIS__HOST=redis
+      - HAYSTACK_QDRANT__HOST=qdrant
+      - HAYSTACK_STORAGE__ENDPOINT_URL=http://localstack:4566
+      - HAYSTACK_LLM__PROVIDERS__LOCAL__BASE_URL=http://ollama:11434
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    networks:
+      - haystack-network
+    deploy:
+      replicas: 2
+
+  # Celery Beat Scheduler
+  scheduler:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    container_name: haystack-scheduler
+    command: celery -A haystack_research.workers.celery_app beat --loglevel=info --scheduler celery.beat.PersistentScheduler
+    environment:
+      - HAYSTACK_CONFIG_PATH=/app/config.yaml
+      - HAYSTACK_DATABASE__HOST=postgres
+      - HAYSTACK_REDIS__HOST=redis
+      - HAYSTACK_STORAGE__ENDPOINT_URL=http://localstack:4566
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - celery_beat_data:/app/celerybeat-schedule
+    networks:
+      - haystack-network
+
+  # Flower for Celery monitoring
+  flower:
+    image: mher/flower:latest
+    container_name: haystack-flower
+    ports:
+      - "5555:5555"
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - FLOWER_PORT=5555
+      - FLOWER_BASIC_AUTH=user:password
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - haystack-network
+
+  # Prometheus for metrics
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    container_name: haystack-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+    networks:
+      - haystack-network
+
+  # Grafana for dashboards
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: haystack-grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    depends_on:
+      - prometheus
+    networks:
+      - haystack-network
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
+  ollama_data:
+  localstack_data:
+  celery_beat_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  haystack-network:
+    driver: bridge

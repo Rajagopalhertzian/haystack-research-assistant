@@ -1,0 +1,283 @@
+# CD Pipeline - GitHub Actions
+# Deploys to staging on main branch, production on tags
+
+name: CD Pipeline
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options: [staging, production]
+      version:
+        description: 'Version to deploy (tag or latest)'
+        required: false
+        type: string
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  AWS_REGION: us-east-1
+
+jobs:
+  # Deploy to Staging
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: staging
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_STAGING_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Pull images from GHCR
+        run: |
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/api:latest
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/worker:latest
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/scheduler:latest
+
+      - name: Tag and push to ECR
+        run: |
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/api:latest ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/api:staging-${{ github.sha }}
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/worker:latest ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/worker:staging-${{ github.sha }}
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/scheduler:latest ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/scheduler:staging-${{ github.sha }}
+
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/api:staging-${{ github.sha }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/worker:staging-${{ github.sha }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/scheduler:staging-${{ github.sha }}
+
+      - name: Deploy to ECS (Blue/Green via CodeDeploy)
+        run: |
+          aws deploy create-deployment \
+            --application-name haystack-research-staging \
+            --deployment-group-name api-deployment-group \
+            --revision '{"revisionType":"AppSpecContent","appSpecContent":{"content":"{\\"version\\":\\"0.0\\",\\"Resources\\":[{\\"TargetService\\":{\\"Type\\":\\"AWS::ECS::Service\\",\\"Properties\\":{\\"TaskDefinition\\":\\"haystack-research-staging-api\\",\\"LoadBalancerInfo\\":{\\"ContainerName\\":\\"api\\",\\"ContainerPort\\":8000}}}}]}"}' \
+            --description "Deploy ${{ github.sha }} to staging" \
+            --file-exists-behavior OVERWRITE
+
+      - name: Wait for deployment
+        run: |
+          DEPLOYMENT_ID=$(aws deploy list-deployments \
+            --application-name haystack-research-staging \
+            --deployment-group-name api-deployment-group \
+            --include-only-statuses InProgress \
+            --query 'deployments[0]' --output text)
+
+          aws deploy wait deployment-successful --deployment-id $DEPLOYMENT_ID
+
+      - name: Run smoke tests
+        run: |
+          sleep 30
+          curl -f https://staging.haystack-research.example.com/health
+          curl -f https://staging.haystack-research.example.com/api/v1/health
+
+      - name: Notify on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.24.0
+        with:
+          payload: |
+            {
+              "text": "❌ Staging deployment failed for ${{ github.repository }}@${{ github.sha }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Staging Deployment Failed*"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {"type": "mrkdwn", "text": "*Repository:* ${{ github.repository }}"},
+                    {"type": "mrkdwn", "text": "*Commit:* ${{ github.sha }}"},
+                    {"type": "mrkdwn", "text": "*Workflow:* ${{ github.workflow }}"},
+                    {"type": "mrkdwn", "text": "*Run:* ${{ github.run_number }}"}
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # Deploy to Production
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${{ github.ref_name }}"
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PRODUCTION_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Pull images from GHCR
+        run: |
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/api:${{ steps.version.outputs.version }}
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/worker:${{ steps.version.outputs.version }}
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/scheduler:${{ steps.version.outputs.version }}
+
+      - name: Tag and push to ECR
+        run: |
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/api:${{ steps.version.outputs.version }} ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/api:production-${{ steps.version.outputs.version }}
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/worker:${{ steps.version.outputs.version }} ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/worker:production-${{ steps.version.outputs.version }}
+          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/scheduler:${{ steps.version.outputs.version }} ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/scheduler:production-${{ steps.version.outputs.version }}
+
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/api:production-${{ steps.version.outputs.version }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/worker:production-${{ steps.version.outputs.version }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.IMAGE_NAME }}/scheduler:production-${{ steps.version.outputs.version }}
+
+      - name: Deploy to ECS (Blue/Green via CodeDeploy)
+        run: |
+          aws deploy create-deployment \
+            --application-name haystack-research-production \
+            --deployment-group-name api-deployment-group \
+            --revision '{"revisionType":"AppSpecContent","appSpecContent":{"content":"{\\"version\\":\\"0.0\\",\\"Resources\\":[{\\"TargetService\\":{\\"Type\\":\\"AWS::ECS::Service\\",\\"Properties\\":{\\"TaskDefinition\\":\\"haystack-research-production-api\\",\\"LoadBalancerInfo\\":{\\"ContainerName\\":\\"api\\",\\"ContainerPort\\":8000}}}}]}"}' \
+            --description "Deploy ${{ steps.version.outputs.version }} to production" \
+            --file-exists-behavior OVERWRITE
+
+      - name: Wait for deployment
+        run: |
+          DEPLOYMENT_ID=$(aws deploy list-deployments \
+            --application-name haystack-research-production \
+            --deployment-group-name api-deployment-group \
+            --include-only-statuses InProgress \
+            --query 'deployments[0]' --output text)
+
+          aws deploy wait deployment-successful --deployment-id $DEPLOYMENT_ID
+
+      - name: Run smoke tests
+        run: |
+          sleep 30
+          curl -f https://haystack-research.example.com/health
+          curl -f https://haystack-research.example.com/api/v1/health
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+
+      - name: Notify on success
+        uses: slackapi/slack-github-action@v1.24.0
+        with:
+          payload: |
+            {
+              "text": "✅ Production deployment successful for ${{ github.repository }}@${{ steps.version.outputs.version }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Production Deployment Successful*"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {"type": "mrkdwn", "text": "*Repository:* ${{ github.repository }}"},
+                    {"type": "mrkdwn", "text": "*Version:* ${{ steps.version.outputs.version }}"},
+                    {"type": "mrkdwn", "text": "*Workflow:* ${{ github.workflow }}"},
+                    {"type": "mrkdwn", "text": "*Run:* ${{ github.run_number }}"}
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Notify on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.24.0
+        with:
+          payload: |
+            {
+              "text": "❌ Production deployment failed for ${{ github.repository }}@${{ steps.version.outputs.version }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Production Deployment Failed*"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {"type": "mrkdwn", "text": "*Repository:* ${{ github.repository }}"},
+                    {"type": "mrkdwn", "text": "*Version:* ${{ steps.version.outputs.version }}"},
+                    {"type": "mrkdwn", "text": "*Workflow:* ${{ github.workflow }}"},
+                    {"type": "mrkdwn", "text": "*Run:* ${{ github.run_number }}"}
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # Post-deployment validation
+  post-deploy-validation:
+    name: Post-Deployment Validation
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, deploy-production]
+    if: always()
+    steps:
+      - name: Check deployment status
+        run: |
+          STAGING_STATUS="${{ needs.deploy-staging.result }}"
+          PROD_STATUS="${{ needs.deploy-production.result }}"
+
+          if [[ "$STAGING_STATUS" != "success" && "$STAGING_STATUS" != "skipped" ]]; then
+            echo "Staging deployment failed"
+            exit 1
+          fi
+
+          if [[ "$PROD_STATUS" != "success" && "$PROD_STATUS" != "skipped" ]]; then
+            echo "Production deployment failed"
+            exit 1
+          fi
+
+          echo "All deployments successful"

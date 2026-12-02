@@ -1,0 +1,77 @@
+# Worker Dockerfile (for Celery workers and scheduler)
+# Multi-stage build for smaller production image
+
+# Build stage
+FROM python:3.11-slim as builder
+
+# Use reliable Debian mirror
+RUN sed -i 's|http://deb.debian.org|http://mirror.csclub.uwaterloo.ca|g' /etc/apt/sources.list
+
+# Install system dependencies with retries
+RUN for i in 1 2 3; do \
+      apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        gcc \
+        g++ \
+        libpq-dev \
+        poppler-utils \
+        tesseract-ocr \
+        libtesseract-dev \
+        curl \
+        && break || sleep 10; \
+    done && rm -rf /var/lib/apt/lists/*
+
+# Install uv for fast package management
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+# Set working directory
+WORKDIR /app
+
+# Copy dependency files
+COPY pyproject.toml uv.lock ./
+
+# Install dependencies (including dev for workers if needed)
+RUN uv sync --frozen --no-dev --no-install-project
+
+# Production stage
+FROM python:3.11-slim as production
+
+# Use reliable Debian mirror
+RUN sed -i 's|http://deb.debian.org|http://mirror.csclub.uwaterloo.ca|g' /etc/apt/sources.list
+
+# Install runtime dependencies with retries
+RUN for i in 1 2 3; do \
+      apt-get update && apt-get install -y --no-install-recommends \
+        libpq5 \
+        poppler-utils \
+        tesseract-ocr \
+        libtesseract-dev \
+        curl \
+        ca-certificates \
+        && break || sleep 10; \
+    done && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash app
+
+# Copy virtual environment from builder
+COPY --from=builder /app/.venv /app/.venv
+
+# Set working directory
+WORKDIR /app
+
+# Copy application code
+COPY haystack_research/ ./haystack_research/
+COPY config.yaml ./
+COPY scripts/ ./scripts/
+
+# Create necessary directories
+RUN mkdir -p /app/logs /app/data /app/tmp && chown -R app:app /app
+
+# Switch to non-root user
+USER app
+
+# Add virtual environment to PATH
+ENV PATH="/app/.venv/bin:$PATH"
+ENV PYTHONPATH="/app:$PYTHONPATH"
+
+# Default command (can be overridden)
+CMD ["celery", "-A", "haystack_research.workers.celery_app", "worker", "--loglevel=info", "--concurrency=4"]

@@ -1,0 +1,77 @@
+# API Server Dockerfile
+# Multi-stage build for smaller production image
+
+# Build stage
+FROM python:3.11-slim as builder
+
+# Use reliable Debian mirror
+RUN sed -i 's|http://deb.debian.org|http://mirror.csclub.uwaterloo.ca|g' /etc/apt/sources.list
+
+# Install system dependencies with retries
+RUN for i in 1 2 3; do \
+      apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        gcc \
+        g++ \
+        libpq-dev \
+        curl \
+        && break || sleep 10; \
+    done && rm -rf /var/lib/apt/lists/*
+
+# Install uv for fast package management
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+# Set working directory
+WORKDIR /app
+
+# Copy dependency files
+COPY pyproject.toml uv.lock ./
+
+# Install dependencies
+RUN uv sync --frozen --no-dev --no-install-project
+
+# Production stage
+FROM python:3.11-slim as production
+
+# Use reliable Debian mirror
+RUN sed -i 's|http://deb.debian.org|http://mirror.csclub.uwaterloo.ca|g' /etc/apt/sources.list
+
+# Install runtime dependencies with retries
+RUN for i in 1 2 3; do \
+      apt-get update && apt-get install -y --no-install-recommends \
+        libpq5 \
+        curl \
+        ca-certificates \
+        && break || sleep 10; \
+    done && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash app
+
+# Copy virtual environment from builder
+COPY --from=builder /app/.venv /app/.venv
+
+# Set working directory
+WORKDIR /app
+
+# Copy application code
+COPY haystack_research/ ./haystack_research/
+COPY config.yaml ./
+
+# Create necessary directories
+RUN mkdir -p /app/logs /app/data && chown -R app:app /app
+
+# Switch to non-root user
+USER app
+
+# Add virtual environment to PATH
+ENV PATH="/app/.venv/bin:$PATH"
+ENV PYTHONPATH="/app:$PYTHONPATH"
+
+# Expose port
+EXPOSE 8000
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+# Run application
+CMD ["uvicorn", "haystack_research.main:app", "--host", "0.0.0.0", "--port", "8000"]

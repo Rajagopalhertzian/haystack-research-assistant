@@ -1,0 +1,111 @@
+# Qdrant Configuration for Haystack Research Assistant
+
+# Storage
+storage:
+  # Path to storage directory
+  storage_path: /qdrant/storage
+
+  # Optimizers
+  optimizers:
+    # Number of threads for optimization
+    indexing_threads: 2
+    # Minimum segment size for optimization
+    min_segment_size: 1000
+    # Maximum segment size before optimization
+    max_segment_size: 200000
+    # Maximum number of segments to optimize at once
+    max_optimization_threads: 1
+    # Flush interval for memmap
+    flush_interval_sec: 5
+
+# Service
+service:
+  # Host to bind
+  host: 0.0.0.0
+  # HTTP port
+  http_port: 6333
+  # gRPC port
+  grpc_port: 6334
+  # Enable CORS
+  enable_cors: true
+  # Max request size (MB)
+  max_request_size_mb: 32
+  # Request timeout (seconds)
+  request_timeout_sec: 30
+
+# Cluster (for production)
+# cluster:
+#   enabled: true
+#   p2p_port: 6335
+#   consensus_port: 6336
+
+# Logging
+log_level: INFO
+log_format: json
+
+# Telemetry
+telemetry:
+  disabled: false
+
+# Collections (created automatically by application)
+# This is for reference - collections are created via API
+collections:
+  papers_text:
+    vectors:
+      size: 1024
+      distance: Cosine
+      hnsw_config:
+        m: 32
+        ef_construct: 256
+        full_scan_threshold: 10000
+      quantization_config:
+        scalar:
+          type: int8
+          quantile: 0.99
+          always_ram: true
+    shard_number: 4
+    replication_factor: 2
+    write_consistency_factor: 1
+
+  papers_tables:
+    vectors:
+      size: 768
+      distance: Cosine
+      hnsw_config:
+        m: 32
+        ef_construct: 256
+        full_scan_threshold: 10000
+      quantization_config:
+        scalar:
+          type: int8
+          quantile: 0.99
+    shard_number: 2
+    replication_factor: 2
+
+  papers_figures:
+    vectors:
+      size: 512
+      distance: Cosine
+      hnsw_config:
+        m: 24
+        ef_construct: 200
+        full_scan_threshold: 10000
+    shard_number: 2
+    replication_factor: 2
+
+  papers_sparse:
+    vectors:
+      size: 256
+      distance: Dot
+      hnsw_config:
+        m: 16
+        ef_construct: 128
+    shard_number: 1
+    replication_factor: 2
+
+# Snapshot (for backups)
+snapshots:
+  # Path for snapshots
+  snapshots_path: /qdrant/snapshots
+  # Retain snapshots for 7 days
+  retention_days: 7

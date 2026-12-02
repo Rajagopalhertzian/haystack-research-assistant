@@ -1,0 +1,105 @@
+# Prometheus Configuration for Haystack Research Assistant
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: 'haystack-research'
+    environment: 'development'
+
+# Alertmanager (optional)
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
+
+# Rule files
+rule_files:
+  - "rules/*.yml"
+
+# Scrape configurations
+scrape_configs:
+  # Prometheus self-monitoring
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # FastAPI application metrics
+  - job_name: 'haystack-api'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:8000']
+        labels:
+          service: 'api'
+          component: 'fastapi'
+    scrape_interval: 10s
+
+  # Celery worker metrics (via flower)
+  - job_name: 'haystack-workers'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:5555']
+        labels:
+          service: 'workers'
+          component: 'celery'
+    scrape_interval: 30s
+
+  # PostgreSQL metrics (via postgres_exporter)
+  - job_name: 'postgres'
+    static_configs:
+      - targets: ['host.docker.internal:9187']
+        labels:
+          service: 'database'
+          component: 'postgres'
+    scrape_interval: 30s
+
+  # Redis metrics (via redis_exporter)
+  - job_name: 'redis'
+    static_configs:
+      - targets: ['host.docker.internal:9121']
+        labels:
+          service: 'cache'
+          component: 'redis'
+    scrape_interval: 30s
+
+  # Qdrant metrics
+  - job_name: 'qdrant'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:6333']
+        labels:
+          service: 'vector-db'
+          component: 'qdrant'
+    scrape_interval: 30s
+
+  # Node exporter (host metrics)
+  - job_name: 'node'
+    static_configs:
+      - targets: ['host.docker.internal:9100']
+        labels:
+          service: 'infrastructure'
+          component: 'node'
+    scrape_interval: 30s
+
+  # Docker metrics
+  - job_name: 'docker'
+    static_configs:
+      - targets: ['host.docker.internal:9323']
+        labels:
+          service: 'infrastructure'
+          component: 'docker'
+    scrape_interval: 30s
+
+# Remote write (for production - send to managed Prometheus/Grafana Cloud)
+# remote_write:
+#   - url: "https://prometheus-prod.example.com/api/v1/write"
+#     basic_auth:
+#       username: "user"
+#       password: "${PROMETHEUS_REMOTE_WRITE_PASSWORD}"
+
+# Remote read (for querying historical data)
+# remote_read:
+#   - url: "https://prometheus-prod.example.com/api/v1/read"
+#     basic_auth:
+#       username: "user"
+#       password: "${PROMETHEUS_REMOTE_READ_PASSWORD}"

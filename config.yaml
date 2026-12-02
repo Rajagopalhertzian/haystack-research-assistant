@@ -1,0 +1,341 @@
+# Haystack Research Assistant Configuration
+# All values can be overridden via environment variables with prefix HAYSTACK_
+# e.g., HAYSTACK_DATABASE__HOST=myhost HAYSTACK_LLM__PROVIDERS__LOCAL__MODEL=llama3.1:70b
+
+# App metadata
+name: "haystack-research-assistant"
+version: "0.1.0"
+environment: "development"
+debug: true
+log_level: "INFO"
+api_prefix: "/api/v1"
+
+# Server configuration
+server:
+  host: "0.0.0.0"
+  port: 8000
+  workers: 4
+  timeout: 300
+  keepalive: 5
+
+# Database configuration
+database:
+  host: "localhost"
+  port: 5432
+  username: "postgres"
+  password: "postgres"
+  name: "haystack_research"
+  pool_size: 10
+  max_overflow: 20
+  pool_timeout: 30
+  pool_recycle: 3600
+  echo: false
+
+# Redis configuration
+redis:
+  host: "localhost"
+  port: 6379
+  password: ""
+  db: 0
+  max_connections: 50
+  socket_timeout: 5
+  socket_connect_timeout: 5
+
+# Celery configuration
+celery:
+  broker_url: "redis://localhost:6379/1"
+  result_backend: "redis://localhost:6379/2"
+  task_serializer: "json"
+  result_serializer: "json"
+  accept_content: ["json"]
+  timezone: "UTC"
+  enable_utc: true
+  task_track_started: true
+  task_time_limit: 3600
+  task_soft_time_limit: 3000
+  worker_prefetch_multiplier: 4
+  worker_max_tasks_per_child: 1000
+  beat_schedule: {}
+
+# Qdrant vector database configuration
+qdrant:
+  host: "localhost"
+  port: 6333
+  grpc_port: 6334
+  api_key: ""
+  https: false
+  prefer_grpc: true
+  timeout: 30
+  collections:
+    text: "papers_text"
+    tables: "papers_tables"
+    figures: "papers_figures"
+    sparse: "papers_sparse"
+
+# S3/MinIO storage configuration
+storage:
+  type: "s3"
+  bucket: "haystack-research-pdfs"
+  region: "us-east-1"
+  endpoint_url: ""
+  access_key: ""
+  secret_key: ""
+  public_url: ""
+
+# LLM Configuration
+llm:
+  # Task routing rules: task_type -> provider_name
+  routing_rules:
+    planning: "anthropic"
+    extraction: "openai"
+    reasoning: "anthropic"
+    summarization: "local"
+    qa: "local"
+    code: "openai"
+    critique: "anthropic"
+    report: "local"
+    chat: "local"
+
+  # Fallback chains per task type
+  fallbacks:
+    planning: ["anthropic", "openai", "groq", "local"]
+    extraction: ["openai", "anthropic", "groq", "local"]
+    reasoning: ["anthropic", "openai", "groq", "local"]
+    summarization: ["local", "groq", "openai", "anthropic"]
+    qa: ["local", "groq", "openai", "anthropic"]
+    code: ["openai", "anthropic", "groq", "local"]
+    critique: ["anthropic", "openai", "groq", "local"]
+    report: ["local", "groq", "openai", "anthropic"]
+    chat: ["local", "groq", "openai", "anthropic"]
+
+  # Provider configurations
+  providers:
+    local:
+      type: "ollama"
+      model: "llama3.1:70b"
+      api_key_env: ""
+      base_url: "http://localhost:11434"
+      enabled: true
+      max_tokens: 8192
+      temperature: 0.1
+      timeout: 120
+      supports_structured_output: true
+      supports_streaming: true
+      cost_per_1k_in: 0.0
+      cost_per_1k_out: 0.0
+
+    groq:
+      type: "groq"
+      model: "llama-3.1-70b-versatile"
+      api_key_env: "GROQ_API_KEY"
+      base_url: ""
+      enabled: true
+      max_tokens: 8192
+      temperature: 0.1
+      timeout: 60
+      supports_structured_output: true
+      supports_streaming: true
+      cost_per_1k_in: 0.0001
+      cost_per_1k_out: 0.0001
+
+    openai:
+      type: "openai"
+      model: "gpt-4o"
+      api_key_env: "OPENAI_API_KEY"
+      base_url: ""
+      enabled: true
+      max_tokens: 8192
+      temperature: 0.1
+      timeout: 60
+      supports_structured_output: true
+      supports_streaming: true
+      cost_per_1k_in: 0.005
+      cost_per_1k_out: 0.015
+
+    anthropic:
+      type: "anthropic"
+      model: "claude-3-5-sonnet-20241022"
+      api_key_env: "ANTHROPIC_API_KEY"
+      base_url: ""
+      enabled: true
+      max_tokens: 8192
+      temperature: 0.1
+      timeout: 60
+      supports_structured_output: true
+      supports_streaming: true
+      cost_per_1k_in: 0.003
+      cost_per_1k_out: 0.015
+
+  # Cost controls
+  cost_controls:
+    daily_budget_usd: 10.0
+    per_query_limit_usd: 0.50
+    prefer_local_when_possible: true
+    log_all_costs: true
+    alert_threshold_pct: 80
+
+# Embedding configurations
+embeddings:
+  text:
+    model: "BAAI/bge-m3"
+    dimensions: 1024
+    batch_size: 32
+    normalize: true
+    device: "cuda"
+    max_length: 8192
+
+  tables:
+    model: "microsoft/TableBERT-base"
+    dimensions: 768
+    batch_size: 16
+    normalize: true
+    device: "cuda"
+    max_length: 8192
+
+  figures:
+    model: "openai/clip-vit-base-patch32"
+    dimensions: 512
+    batch_size: 32
+    normalize: true
+    device: "cuda"
+    max_length: 8192
+
+# Retrieval configuration
+retrieval:
+  hybrid:
+    vector_weight: 0.7
+    bm25_weight: 0.3
+    rrf_k: 60
+  reranker:
+    enabled: true
+    model: "BAAI/bge-reranker-v2-m3"
+    top_k: 20
+    batch_size: 8
+  default_top_k: 10
+  max_top_k: 100
+  citation_graph:
+    enabled: true
+    max_hops: 2
+    max_per_hop: 10
+
+# Document ingestion configuration
+ingestion:
+  pdf:
+    extract_tables: true
+    extract_figures: true
+    table_detector: "pdfplumber"
+    figure_detector: "pymupdf"
+  chunking:
+    chunk_size: 512
+    chunk_overlap: 64
+    respect_sections: true
+    preserve_citations: true
+    preserve_formulas: true
+  batch_size: 10
+  max_concurrent_downloads: 5
+  download_timeout: 120
+  arxiv:
+    rate_limit: 2.0
+    max_results: 100
+  pubmed:
+    rate_limit: 3.0
+    max_results: 100
+  patents:
+    rate_limit: 1.0
+    max_results: 50
+
+# Evaluation configuration
+evaluation:
+  golden_set_path: "tests/evaluation/golden_set.jsonl"
+  ragas_metrics:
+    - "faithfulness"
+    - "answer_relevancy"
+    - "context_precision"
+    - "context_recall"
+  custom_metrics:
+    - "citation_accuracy"
+    - "table_extraction_f1"
+    - "multi_hop_completeness"
+    - "hallucination_rate"
+  thresholds:
+    faithfulness: 0.85
+    answer_relevancy: 0.80
+    context_precision: 0.75
+    context_recall: 0.75
+    citation_accuracy: 0.90
+    table_extraction_f1: 0.80
+    multi_hop_completeness: 0.70
+    hallucination_rate: 0.05
+  runner:
+    parallel: true
+    num_workers: 4
+
+# Observability configuration
+observability:
+  langfuse:
+    enabled: false
+    host: "https://cloud.langfuse.com"
+    public_key_env: "LANGFUSE_PUBLIC_KEY"
+    secret_key_env: "LANGFUSE_SECRET_KEY"
+    project_name: "haystack-research"
+    flush_interval: 10
+
+  langsmith:
+    enabled: false
+    api_key_env: "LANGSMITH_API_KEY"
+    project: "haystack-research"
+    endpoint: "https://api.smith.langchain.com"
+
+  metrics:
+    enabled: true
+    port: 9090
+    path: "/metrics"
+
+  tracing:
+    enabled: true
+    sample_rate: 0.1
+    exporter: "console"
+    otlp_endpoint: ""
+
+# Security configuration
+security:
+  cors_enabled: true
+  cors_allow_origins: ["*"]
+  cors_allow_credentials: true
+  cors_allow_methods: ["*"]
+  cors_allow_headers: ["*"]
+  rate_limit_enabled: true
+  rate_limit_requests_per_minute: 60
+  rate_limit_requests_per_hour: 1000
+  rate_limit_burst: 10
+  api_keys_enabled: false
+  api_keys_header_name: "X-API-Key"
+  api_keys_env: "API_KEYS"
+
+# External API configuration
+external_apis:
+  arxiv:
+    base_url: "http://export.arxiv.org/api/query"
+    rate_limit: 2.0
+  pubmed:
+    base_url: "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+    rate_limit: 3.0
+  crossref:
+    base_url: "https://api.crossref.org"
+    rate_limit: 50.0
+  semantic_scholar:
+    base_url: "https://api.semanticscholar.org/graph/v1"
+    rate_limit: 100.0
+  google_patents:
+    base_url: "https://patents.google.com"
+    rate_limit: 1.0
+
+# Feature flags
+features:
+  enable_streaming: true
+  enable_feedback: true
+  enable_export_pdf: true
+  enable_export_markdown: true
+  enable_citation_graph: true
+  enable_multi_agent: true
+  enable_cost_tracking: true

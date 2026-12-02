@@ -1,0 +1,218 @@
+# Nightly Evaluation Pipeline
+# Runs RAGAS evaluation and custom metrics nightly
+
+name: Nightly Evaluation
+
+on:
+  schedule:
+    - cron: '3 3 * * *'  # 3:03 AM UTC daily (avoids :00 crowd)
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: 'Evaluation dataset to use'
+        required: false
+        type: choice
+        options: [golden, regression, full]
+        default: golden
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # Run evaluation
+  evaluate:
+    name: Run Evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -e ".[dev,eval]"
+          pip install ragas datasets
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_EVAL_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Download evaluation dataset
+        run: |
+          aws s3 cp s3://haystack-research-eval-datasets/${{ github.event.inputs.dataset || 'golden' }}.jsonl eval_dataset.jsonl
+
+      - name: Pull latest API image
+        run: |
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/api:latest
+
+      - name: Start evaluation services
+        run: |
+          docker-compose -f docker/docker-compose.eval.yml up -d
+        env:
+          DATABASE_URL: ${{ secrets.EVAL_DATABASE_URL }}
+          REDIS_URL: ${{ secrets.EVAL_REDIS_URL }}
+          QDRANT_URL: ${{ secrets.EVAL_QDRANT_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+
+      - name: Wait for services
+        run: |
+          sleep 15
+          curl -f http://localhost:8000/health
+
+      - name: Run RAGAS evaluation
+        run: |
+          python -m haystack_research.evaluation.run_eval \
+            --dataset eval_dataset.jsonl \
+            --output eval_results.json \
+            --api-url http://localhost:8000 \
+            --metrics faithfulness,answer_relevancy,context_precision,context_recall,citation_accuracy,table_extraction_f1,multi_hop_completeness,hallucination_rate
+
+      - name: Check evaluation thresholds
+        run: |
+          python -m haystack_research.evaluation.check_thresholds \
+            --results eval_results.json \
+            --faithfulness 0.85 \
+            --citation-accuracy 0.90 \
+            --answer-relevancy 0.80 \
+            --context-precision 0.75 \
+            --context-recall 0.75
+
+      - name: Generate evaluation report
+        run: |
+          python -m haystack_research.evaluation.generate_report \
+            --results eval_results.json \
+            --output eval_report.html \
+            --compare-with previous
+
+      - name: Upload evaluation results
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-results
+          path: |
+            eval_results.json
+            eval_report.html
+          retention-days: 30
+
+      - name: Publish to Langfuse
+        if: env.LANGFUSE_PUBLIC_KEY != ''
+        run: |
+          python -m haystack_research.evaluation.publish_langfuse \
+            --results eval_results.json \
+            --run-name "nightly-${{ github.run_number }}"
+        env:
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          LANGFUSE_HOST: ${{ secrets.LANGFUSE_HOST }}
+
+      - name: Comment on PR (if workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const results = JSON.parse(fs.readFileSync('eval_results.json', 'utf8'));
+
+            const summary = results.summary;
+            const body = `## Nightly Evaluation Results
+
+            | Metric | Score | Threshold | Status |
+            |--------|-------|-----------|--------|
+            | Faithfulness | ${summary.faithfulness.mean.toFixed(3)} | 0.85 | ${summary.faithfulness.mean >= 0.85 ? '✅' : '❌'} |
+            | Answer Relevancy | ${summary.answer_relevancy.mean.toFixed(3)} | 0.80 | ${summary.answer_relevancy.mean >= 0.80 ? '✅' : '❌'} |
+            | Context Precision | ${summary.context_precision.mean.toFixed(3)} | 0.75 | ${summary.context_precision.mean >= 0.75 ? '✅' : '❌'} |
+            | Context Recall | ${summary.context_recall.mean.toFixed(3)} | 0.75 | ${summary.context_recall.mean >= 0.75 ? '✅' : '❌'} |
+            | Citation Accuracy | ${summary.citation_accuracy.mean.toFixed(3)} | 0.90 | ${summary.citation_accuracy.mean >= 0.90 ? '✅' : '❌'} |
+            | Table Extraction F1 | ${summary.table_extraction_f1.mean.toFixed(3)} | 0.80 | ${summary.table_extraction_f1.mean >= 0.80 ? '✅' : '❌'} |
+            | Multi-hop Completeness | ${summary.multi_hop_completeness.mean.toFixed(3)} | 0.70 | ${summary.multi_hop_completeness.mean >= 0.70 ? '✅' : '❌'} |
+            | Hallucination Rate | ${summary.hallucination_rate.mean.toFixed(3)} | 0.05 | ${summary.hallucination_rate.mean <= 0.05 ? '✅' : '❌'} |
+
+            *Run: ${{ github.run_number }}*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+      - name: Notify on regression
+        if: failure()
+        uses: slackapi/slack-github-action@v1.24.0
+        with:
+          payload: |
+            {
+              "text": "⚠️ Nightly evaluation detected regression!",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Nightly Evaluation Regression Detected*"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {"type": "mrkdwn", "text": "*Repository:* ${{ github.repository }}"},
+                    {"type": "mrkdwn", "text": "*Run:* ${{ github.run_number }}"},
+                    {"type": "mrkdwn", "text": "*Dataset:* ${{ github.event.inputs.dataset || 'golden' }}"}
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # Compare with baseline
+  compare-baseline:
+    name: Compare with Baseline
+    runs-on: ubuntu-latest
+    needs: evaluate
+    steps:
+      - name: Download previous results
+        uses: actions/download-artifact@v4
+        with:
+          name: evaluation-results
+          path: current
+
+      - name: Download baseline results
+        run: |
+          aws s3 cp s3://haystack-research-eval-results/baseline.json baseline.json || echo '{"faithfulness": 0.85}' > baseline.json
+
+      - name: Compare results
+        run: |
+          python -m haystack_research.evaluation.compare_results \
+            --current current/eval_results.json \
+            --baseline baseline.json \
+            --threshold 0.02
+
+      - name: Update baseline if improved
+        if: success()
+        run: |
+          cp current/eval_results.json baseline.json
+          aws s3 cp baseline.json s3://haystack-research-eval-results/baseline.json
+
+  # Cleanup
+  cleanup:
+    name: Cleanup
+    runs-on: ubuntu-latest
+    needs: [evaluate, compare-baseline]
+    if: always()
+    steps:
+      - name: Stop evaluation services
+        run: |
+          docker-compose -f docker/docker-compose.eval.yml down -v
